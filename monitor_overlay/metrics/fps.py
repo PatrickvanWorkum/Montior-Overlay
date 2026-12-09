@@ -1,0 +1,268 @@
+"""Frame rate measurement.
+
+Real per-game frame rates come from Intel's PresentMon (ETW based, needs admin and
+the executable dropped into `tools/`). Without it we fall back to the DWM
+composition counters, which track windowed/desktop presents.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+from ..winapi import composition_timing, performance_counter_ticks
+
+_CREATE_NO_WINDOW = 0x08000000
+_FRAME_TIME_COLUMNS = ("msbetweenpresents", "frametime", "msbetweendisplaychange")
+_APP_COLUMNS = ("application", "processname")
+
+
+def _tools_dirs() -> list[Path]:
+    """Where PresentMon.exe may live, running from source or frozen by PyInstaller."""
+    candidates = [Path(__file__).resolve().parents[2] / "tools"]
+    if getattr(sys, "frozen", False):
+        candidates.insert(0, Path(sys.executable).resolve().parent / "tools")
+        bundle = getattr(sys, "_MEIPASS", "")
+        if bundle:
+            candidates.append(Path(bundle) / "tools")
+    return candidates
+
+
+def find_presentmon(configured: str = "") -> str | None:
+    if configured and os.path.isfile(configured):
+        return configured
+    for tools in _tools_dirs():
+        if tools.is_dir():
+            for candidate in sorted(tools.glob("*.exe")):
+                if "presentmon" in candidate.name.lower():
+                    return str(candidate)
+    for name in ("PresentMon.exe", "presentmon.exe", "PresentMon"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for fixed in (
+        r"C:\Program Files\Intel\PresentMon\PresentMon.exe",
+        r"C:\Program Files (x86)\Intel\PresentMon\PresentMon.exe",
+    ):
+        if os.path.isfile(fixed):
+            return fixed
+    return None
+
+
+def parse_header(line: str) -> tuple[int, int | None] | None:
+    """Locate the frame time and application columns in a PresentMon CSV header.
+
+    Returns None for anything that is not a usable header, which also filters out
+    the warning and error text PresentMon prints before the CSV starts.
+    """
+    if "," not in line:
+        return None
+    columns = [column.strip().lower() for column in line.strip().split(",")]
+    frame_column = next((columns.index(c) for c in _FRAME_TIME_COLUMNS if c in columns), None)
+    if frame_column is None:
+        return None
+    app_column = next((columns.index(c) for c in _APP_COLUMNS if c in columns), None)
+    return frame_column, app_column
+
+
+def aggregate(samples: list[tuple[float, str, float]], now: float, window: float = 1.0) -> float | None:
+    """Mean frame rate of the busiest application in the last `window` seconds."""
+    recent = [sample for sample in samples if sample[0] >= now - window]
+    if not recent:
+        return None
+    by_app: dict[str, list[float]] = {}
+    for _, app, frame_ms in recent:
+        by_app.setdefault(app, []).append(frame_ms)
+    busiest = max(by_app.values(), key=len)
+    mean_ms = sum(busiest) / len(busiest)
+    return 1000.0 / mean_ms if mean_ms > 0 else None
+
+
+class PresentMonBackend:
+    name = "PresentMon"
+    ARG_SETS = (
+        # PresentMon 2.x, then the 1.x single-dash spelling.
+        ["--output_stdout", "--no_console_stats", "--stop_existing_session"],
+        ["-output_stdout", "-stop_existing_session", "-no_top"],
+    )
+
+    def __init__(self, configured_path: str = "") -> None:
+        exe = find_presentmon(configured_path)
+        if exe is None:
+            raise RuntimeError("PresentMon.exe not found - see README")
+        self._exe = exe
+        self._samples: deque[tuple[float, str, float]] = deque(maxlen=4000)
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._proc: subprocess.Popen | None = None
+        self._own_exe = os.path.basename(sys.executable).lower()
+        self._started = False
+        for args in self.ARG_SETS:
+            if self._try_start(args):
+                self._started = True
+                break
+        if not self._started:
+            raise RuntimeError("PresentMon could not start (needs Administrator)")
+
+    def _try_start(self, args: list[str]) -> bool:
+        try:
+            proc = subprocess.Popen(
+                [self._exe, *args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+        except OSError:
+            return False
+
+        assert proc.stdout is not None
+        columns = None
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            line = proc.stdout.readline()
+            if not line:  # PresentMon exited, usually "access denied" without elevation
+                break
+            columns = parse_header(line)
+            if columns is not None:
+                break
+
+        if columns is None:
+            proc.terminate()
+            return False
+
+        frame_col, app_col = columns
+        self._proc = proc
+        threading.Thread(target=self._pump, args=(proc, frame_col, app_col), daemon=True).start()
+        return True
+
+    def _pump(self, proc: subprocess.Popen, frame_col: int, app_col: int | None) -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if self._stop.is_set():
+                break
+            parts = line.strip().split(",")
+            if len(parts) <= frame_col:
+                continue
+            try:
+                frame_ms = float(parts[frame_col])
+            except ValueError:
+                continue
+            if frame_ms <= 0:
+                continue
+            app = parts[app_col].strip() if app_col is not None and len(parts) > app_col else "app"
+            if app.lower() == self._own_exe:
+                continue
+            with self._lock:
+                self._samples.append((time.monotonic(), app, frame_ms))
+
+    def read(self) -> float | None:
+        with self._lock:
+            samples = list(self._samples)
+        return aggregate(samples, time.monotonic())
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._proc is not None and self._proc.poll() is None:
+            self._proc.terminate()
+
+
+class DwmBackend:
+    """Counts frames the desktop compositor has displayed."""
+
+    name = "DWM estimate"
+
+    def __init__(self) -> None:
+        if composition_timing() is None:
+            raise RuntimeError("DWM composition timing unavailable")
+        self._last: tuple[int, int] | None = None
+        self._value: float | None = None
+
+    def read(self) -> float | None:
+        info = composition_timing()
+        if info is None:
+            return None
+        counter, freq = performance_counter_ticks()
+        frames = int(info.cFramesDisplayed)
+        if self._last is None:
+            self._last = (frames, counter)
+            return None
+        last_frames, last_counter = self._last
+        elapsed = (counter - last_counter) / freq
+        if elapsed < 0.25:
+            return self._value
+        self._last = (frames, counter)
+        if frames < last_frames:
+            return self._value
+        self._value = (frames - last_frames) / elapsed
+        return self._value
+
+    def close(self) -> None:
+        pass
+
+
+class FpsProvider:
+    """Picks the best available backend and keeps the rolling history."""
+
+    WINDOW_SECONDS = 60.0
+    GRAPH_POINTS = 120
+
+    def __init__(self, presentmon_path: str = "") -> None:
+        self.primary: PresentMonBackend | None = None
+        self.fallback: DwmBackend | None = None
+        self.source = "unavailable"
+        self.detail = ""
+        try:
+            self.primary = PresentMonBackend(presentmon_path)
+        except Exception as exc:
+            self.detail = str(exc)
+        try:
+            self.fallback = DwmBackend()
+        except Exception:
+            self.fallback = None
+        self._history: deque[tuple[float, float]] = deque(maxlen=2000)
+
+    def reset_peaks(self) -> None:
+        self._history.clear()
+
+    def read(self) -> dict:
+        value = None
+        source = "unavailable"
+        if self.primary is not None:
+            value = self.primary.read()
+            if value is not None:
+                source = self.primary.name
+        if value is None and self.fallback is not None:
+            value = self.fallback.read()
+            if value is not None:
+                source = self.fallback.name
+        self.source = source
+
+        now = time.monotonic()
+        if value is not None:
+            self._history.append((now, value))
+        cutoff = now - self.WINDOW_SECONDS
+        while self._history and self._history[0][0] < cutoff:
+            self._history.popleft()
+
+        values = [v for _, v in self._history]
+        return {
+            "fps": value,
+            "fps_min": min(values) if values else None,
+            "fps_max": max(values) if values else None,
+            "fps_avg": sum(values) / len(values) if values else None,
+            "fps_history": values[-self.GRAPH_POINTS :],
+            "fps_source": source,
+        }
+
+    def close(self) -> None:
+        for backend in (self.primary, self.fallback):
+            if backend is not None:
+                backend.close()

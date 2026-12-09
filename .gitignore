@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.pyc
+tools/*.exe
+build/
+dist/
+Monitor Overlay/
+*.spec
+build_version.txt
+*.log
+_*.png
+
+.idea/
+.vs/
+*.user
+Thumbs.db
+Desktop.ini
