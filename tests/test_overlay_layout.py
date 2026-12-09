@@ -13,10 +13,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from monitor_overlay.config import DETAIL_LEVELS, POSITIONS, SettingsStore  # noqa: E402
-from monitor_overlay.metrics import Snapshot  # noqa: E402
-from monitor_overlay.ui.control import ControlWindow  # noqa: E402
-from monitor_overlay.ui.overlay import OverlayWindow  # noqa: E402
+from config import DETAIL_LEVELS, POSITIONS, SettingsStore  # noqa: E402
+from metrics import Snapshot  # noqa: E402
+from ui.control import ControlWindow  # noqa: E402
+from ui.overlay import OverlayWindow  # noqa: E402
 from tools.render_preview import SAMPLE  # noqa: E402
 
 EXTRA_FIELDS = ("show_gpu_temp", "show_disk", "show_network", "show_app_usage", "show_clock")

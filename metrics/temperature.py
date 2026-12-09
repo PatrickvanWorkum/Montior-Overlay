@@ -9,17 +9,17 @@ Checked in order of preference:
 from __future__ import annotations
 
 import ctypes
+import http.client
 import json
 import re
 import subprocess
 import threading
 import time
-import urllib.error
-import urllib.request
 from ctypes import wintypes
 
 _CREATE_NO_WINDOW = 0x08000000
 _PREFERRED_LABELS = ("cpu package", "core (tctl/tdie)", "cpu total", "package", "tctl")
+_TEMP_VALUE = re.compile(r"\s*([\d.]+)\s*°?\s*C")
 _PDH_MORE_DATA = 0x800007D2
 _PDH_FMT_DOUBLE = 0x00000200
 _pdh = ctypes.WinDLL("pdh")
@@ -119,19 +119,13 @@ def _powershell(script: str, timeout: float = 6.0) -> str | None:
     return result.stdout.strip() or None
 
 
-def _from_web_server(port: int) -> float | None:
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/data.json", timeout=0.6) as response:
-            tree = json.loads(response.read().decode("utf-8", "replace"))
-    except (urllib.error.URLError, OSError, ValueError, TimeoutError):
-        return None
-
+def _hottest_cpu(tree: dict) -> float | None:
     found: list[tuple[str, float]] = []
 
     def walk(node: dict) -> None:
         text = node.get("Text", "")
         value = node.get("Value", "")
-        match = re.match(r"\s*([\d.]+)\s*°?\s*C", str(value))
+        match = _TEMP_VALUE.match(str(value))
         if match:
             found.append((text.lower(), float(match.group(1))))
         for child in node.get("Children", []) or []:
@@ -190,59 +184,114 @@ class CpuTemperatureProvider:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._zones: _ThermalZones | None = None
+        self._http: http.client.HTTPConnection | None = None
+        self._next_shell = 0.0
+        self._shell_gap = 20.0
 
     def set_enabled(self, enabled: bool) -> None:
         if enabled == self.enabled:
             return
         self.enabled = enabled
         if enabled:
+            self._next_shell = 0.0
+            self._shell_gap = 20.0
             self._stop.clear()
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(target=self._loop, daemon=True)
                 self._thread.start()
             self._wake.set()
         else:
+            self._close_http()
             with self._lock:
                 self._value = None
             self.source = "disabled"
 
+    def _close_http(self) -> None:
+        conn = self._http
+        self._http = None
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _fetch_web(self) -> float | None:
+        value, failed = self._fetch_web_once()
+        if failed:
+            value, _failed = self._fetch_web_once()
+        return value
+
+    def _fetch_web_once(self) -> tuple[float | None, bool]:
+        conn = self._http
+        try:
+            if conn is None:
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=0.4)
+                self._http = conn
+            conn.request("GET", "/data.json")
+            response = conn.getresponse()
+            payload = response.read()
+        except (OSError, http.client.HTTPException, TimeoutError):
+            self._close_http()
+            return None, True
+        if response.status != 200:
+            self._close_http()
+            return None, True
+        try:
+            tree = json.loads(payload)
+        except ValueError:
+            return None, False
+        return _hottest_cpu(tree), False
+
+    def _read_fast(self) -> tuple[float | None, str]:
+        web = self._fetch_web()
+        if web is not None:
+            return web, "LibreHardwareMonitor web server"
+        if self._zones is None:
+            self._zones = _ThermalZones()
+        zone = self._zones.read() if self._zones is not None else None
+        if zone is not None:
+            return zone, "Windows thermal zone"
+        return None, "unavailable"
+
+    def _read_shell(self) -> tuple[float | None, str]:
+        for reader, label in (
+            (_from_lhm_wmi, "LibreHardwareMonitor WMI"),
+            (_from_thermal_zone, "ACPI thermal zone"),
+        ):
+            value = reader()
+            if value is not None:
+                return value, label
+        return None, "unavailable"
+
     def _loop(self) -> None:
-        attempts = 0
         while not self._stop.is_set():
             if not self.enabled:
+                self._close_http()
                 self._wake.wait(1.0)
                 self._wake.clear()
                 continue
 
-            if self._zones is None:
-                self._zones = _ThermalZones()
-
-            value, source = None, "unavailable"
-            web = _from_web_server(self.port)
-            if web is not None:
-                value, source = web, "LibreHardwareMonitor web server"
-            else:
-                zone = self._zones.read() if self._zones is not None else None
-                if zone is not None:
-                    value, source = zone, "Windows thermal zone"
+            value, source = self._read_fast()
             if value is None:
-                for reader, label in (
-                    (_from_lhm_wmi, "LibreHardwareMonitor WMI"),
-                    (_from_thermal_zone, "ACPI thermal zone"),
-                ):
-                    value = reader()
-                    if value is not None:
-                        source = label
-                        break
+                now = time.monotonic()
+                if now >= self._next_shell:
+                    # PowerShell startup dwarfs the rest of the overlay, and temperature
+                    # moves slowly, so the shell fallback is kept on a long interval.
+                    value, source = self._read_shell()
+                    if value is None:
+                        self._shell_gap = min(120.0, self._shell_gap * 2.0)
+                        source = "unavailable"
+                    else:
+                        self._shell_gap = 20.0
+                    self._next_shell = now + self._shell_gap
+                else:
+                    with self._lock:
+                        value, source = self._value, self.source
 
             with self._lock:
                 self._value = value
-            self.source = source
-            attempts += 1
-
-            # Nothing responded yet: back off so we are not spawning shells forever.
-            wait = self.interval if value is not None else min(30.0, 5.0 * attempts)
-            self._stop.wait(wait)
+            self.source = source or "unavailable"
+            self._stop.wait(self.interval)
 
     def read(self) -> dict:
         with self._lock:
@@ -251,5 +300,6 @@ class CpuTemperatureProvider:
     def close(self) -> None:
         self._stop.set()
         self._wake.set()
+        self._close_http()
         if self._zones is not None:
             self._zones.close()

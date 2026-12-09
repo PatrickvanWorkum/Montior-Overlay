@@ -18,9 +18,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import autostart
-from ..config import POSITIONS, SettingsStore
-from ..metrics import Snapshot
+import autostart
+from config import POSITIONS, SettingsStore
+from metrics import Snapshot
 from . import theme
 from .help import HelpDialog
 from .layout_editor import LayoutEditor
@@ -233,6 +233,7 @@ class ControlWindow(QWidget):
         margin_row.setContentsMargins(0, 0, 0, 0)
         margin_row.setSpacing(8)
         self._margin_link_touched = False
+        self._last_snapshot: Snapshot | None = None
         self.margin_link = QCheckBox("X & Y together")
         self.margin_link.toggled.connect(self._on_margin_link)
         self.margin_x_label = QLabel("X")
@@ -501,13 +502,27 @@ class ControlWindow(QWidget):
         self.gpu_status.setText(sources.get("gpu", "unavailable"))
 
     def update_status(self, snapshot: Snapshot) -> None:
-        self.temp_status.setText(snapshot.cpu_temp_source)
+        self._last_snapshot = snapshot
+        if self.isVisible():
+            self._paint_status(snapshot)
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        super().showEvent(event)
+        if self._last_snapshot is not None:
+            self._paint_status(self._last_snapshot)
+
+    def _paint_status(self, snapshot: Snapshot) -> None:
+        source = snapshot.cpu_temp_source
+        if source != self.temp_status.text():
+            self.temp_status.setText(source)
         fps = "--" if snapshot.fps is None else f"{snapshot.fps:.0f}"
         gpu = "--" if snapshot.gpu_util is None else f"{snapshot.gpu_util:.0f}%"
-        self.live_status.setText(
+        text = (
             f"{fps} FPS   CPU {snapshot.cpu_total:.0f}%   GPU {gpu}   "
             f"RAM {snapshot.ram_used_gb:.1f}/{snapshot.ram_total_gb:.1f} GB"
         )
+        if text != self.live_status.text():
+            self.live_status.setText(text)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt naming
         event.ignore()

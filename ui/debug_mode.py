@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..config import config_dir
+from config import config_dir
 from . import theme
 from .widgets import Dropdown, SettingRow, Slider, SpinBox, ToggleSwitch
 

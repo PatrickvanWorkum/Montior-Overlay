@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import sys
 from pathlib import Path
 
@@ -9,14 +10,14 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from .config import SettingsStore
-from .metrics import MetricsCollector
-from .ui.control import ControlWindow
-from .ui.overlay import OverlayWindow
+from config import SettingsStore
+from metrics import MetricsCollector
+from ui.control import ControlWindow
+from ui.overlay import OverlayWindow
 
 
 def _icon_file() -> str | None:
-    candidates = [Path(__file__).resolve().parent.parent / "assets" / "icon.ico"]
+    candidates = [Path(__file__).resolve().parent / "assets" / "icon.ico"]
     bundle = getattr(sys, "_MEIPASS", "")
     if bundle:
         candidates.insert(0, Path(bundle) / "assets" / "icon.ico")
@@ -48,7 +49,8 @@ class MonitorOverlayApp:
         self.app = QApplication(argv)
         self.app.setApplicationName("Monitor Overlay")
         self.app.setQuitOnLastWindowClosed(False)
-        self.app.setWindowIcon(_tray_icon())
+        self._icon = _tray_icon()
+        self.app.setWindowIcon(self._icon)
 
         self.store = SettingsStore()
         self.overlay = OverlayWindow(self.store)
@@ -80,7 +82,7 @@ class MonitorOverlayApp:
         self.collector.start()
 
     def _build_tray(self) -> None:
-        self.tray = QSystemTrayIcon(_tray_icon(), self.app)
+        self.tray = QSystemTrayIcon(self._icon, self.app)
         self.tray.setToolTip("Monitor Overlay")
         menu = QMenu()
 
@@ -130,6 +132,11 @@ class MonitorOverlayApp:
         self.app.quit()
 
     def run(self, show_settings: bool = True) -> int:
+        # Startup objects stay put for the life of the process. Scanning them on
+        # every collection is pure overhead once the bar is up.
+        gc.collect()
+        gc.freeze()
+        gc.set_threshold(4000, 20, 20)
         self.collector.start()
         self.overlay.start()
         if show_settings:

@@ -61,18 +61,19 @@ The control window covers overlay corner, four detail levels, the FPS and per-co
 ## Layout
 
 ```
-monitor_overlay/
-  app.py            tray icon, hotkey, wiring
-  autostart.py      Run key, scheduled task, elevation
-  config.py         settings, JSON persistence
-  pdh.py            performance-counter queries
-  winapi.py         click-through, topmost, foreground window
-  metrics/          one provider per reading, sampled off the UI thread
-  ui/overlay.py     the bar, drawn with QPainter
-  ui/control.py     the settings window
-docs/metrics.md     where each number comes from
-tests/              run each file with the venv interpreter
-tools/              PresentMon.exe (not committed), icon generator, preview renderer
+__main__.py       entry point
+app.py            tray icon and wiring
+autostart.py      Run key, scheduled task, elevation
+config.py         settings, JSON persistence
+pdh.py            performance-counter queries
+winapi.py         click-through, topmost, foreground window
+metrics/          one provider per reading, sampled off the UI thread
+ui/overlay.py     the bar, drawn with QPainter
+ui/control.py     the settings window
+assets/           application icon
+docs/metrics.md   where each number comes from
+tests/            run each file with the venv interpreter
+tools/            PresentMon.exe (not committed), icon generator, preview renderer
 ```
 
 The overlay window is frameless, per-pixel alpha, click-through, and always on top, so the bar never takes mouse input. Topmost is reasserted every 1.5 seconds because games replace the top of the z-order.

@@ -4,17 +4,25 @@ from __future__ import annotations
 
 import psutil
 
-from ..pdh import PROCESSOR_PERFORMANCE, PROCESSOR_UTILITY, PdhQuery
+from pdh import PROCESSOR_PERFORMANCE, PROCESSOR_UTILITY, PdhQuery
 
 
 class CpuProvider:
     def __init__(self) -> None:
-        psutil.cpu_percent(percpu=True)
-        psutil.cpu_percent()
-        self.base_ghz = self._base_ghz()
+        self.base_ghz = 0.0
         self.core_count = psutil.cpu_count(logical=True) or 1
         self.effective_peak = 0.0
         self.ghz_peak = 0.0
+        self._pdh: PdhQuery | None = None
+        self._ready = False
+
+    def ensure(self) -> None:
+        if self._ready:
+            return
+        self._ready = True
+        # Prime the counter so the next read measures a real interval.
+        psutil.cpu_percent(percpu=True)
+        self.base_ghz = self._base_ghz()
         self._pdh = PdhQuery(
             {"utility": PROCESSOR_UTILITY, "performance": PROCESSOR_PERFORMANCE}
         )
@@ -33,6 +41,8 @@ class CpuProvider:
         self.ghz_peak = 0.0
 
     def read(self) -> dict:
+        self.ensure()
+        assert self._pdh is not None
         cores = psutil.cpu_percent(percpu=True)
         total = sum(cores) / len(cores) if cores else 0.0
         counters = self._pdh.collect()
@@ -68,4 +78,5 @@ class CpuProvider:
         }
 
     def close(self) -> None:
-        self._pdh.close()
+        if self._pdh is not None:
+            self._pdh.close()

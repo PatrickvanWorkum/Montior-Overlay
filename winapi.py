@@ -26,6 +26,12 @@ user32.SetWindowLongPtrW.restype = ctypes.c_void_p
 user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
 user32.GetWindowLongPtrW.restype = ctypes.c_void_p
 user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetWindow.restype = wintypes.HWND
+user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+
+GW_HWNDPREV = 3
+_PROCESS_NAME = ctypes.create_unicode_buffer(512)
+_last_foreground: tuple[int, str] = (0, "")
 
 
 def _hwnd(handle) -> wintypes.HWND:
@@ -45,9 +51,14 @@ def apply_overlay_styles(handle, click_through: bool = True) -> None:
 
 
 def raise_to_top(handle) -> None:
-    """Re-assert topmost; games often steal the top of the z-order."""
+    """Re-assert topmost only when some other window has climbed above the bar."""
+    hwnd = _hwnd(handle)
+    kernel32.SetLastError(0)
+    above = user32.GetWindow(hwnd, GW_HWNDPREV)
+    if not above and not ctypes.get_last_error():
+        return
     user32.SetWindowPos(
-        _hwnd(handle),
+        hwnd,
         wintypes.HWND(HWND_TOPMOST),
         0,
         0,
@@ -129,26 +140,40 @@ def performance_counter_ticks() -> tuple[int, int]:
     return counter.value, freq.value or 1
 
 
+def _process_name(pid: int) -> str:
+    if not pid:
+        return ""
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ""
+    try:
+        size = wintypes.DWORD(len(_PROCESS_NAME))
+        if kernel32.QueryFullProcessImageNameW(handle, 0, _PROCESS_NAME, ctypes.byref(size)):
+            return os.path.basename(_PROCESS_NAME.value)
+        return ""
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def foreground_window_info() -> tuple[str, int, bool]:
     """Return (process name, pid, looks like a fullscreen app) for the focused window."""
+    global _last_foreground
     hwnd = user32.GetForegroundWindow()
     if not hwnd:
         return "", 0, False
 
     pid = wintypes.DWORD()
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    name = ""
-    handle = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
-    if handle:
-        buf = ctypes.create_unicode_buffer(512)
-        size = wintypes.DWORD(len(buf))
-        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
-            name = os.path.basename(buf.value)
-        kernel32.CloseHandle(handle)
+    pid_value = int(pid.value)
+    if pid_value == _last_foreground[0]:
+        name = _last_foreground[1]
+    else:
+        name = _process_name(pid_value)
+        _last_foreground = (pid_value, name)
 
     rect = wintypes.RECT()
     user32.GetWindowRect(hwnd, ctypes.byref(rect))
     screen_w = user32.GetSystemMetrics(0)
     screen_h = user32.GetSystemMetrics(1)
     fullscreen = (rect.right - rect.left) >= screen_w and (rect.bottom - rect.top) >= screen_h
-    return name, pid.value, fullscreen
+    return name, pid_value, fullscreen

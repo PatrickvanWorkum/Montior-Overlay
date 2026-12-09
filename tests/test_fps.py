@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from monitor_overlay.metrics.fps import PresentMonBackend, aggregate, parse_header  # noqa: E402
+from metrics.fps import PresentMonBackend, aggregate, parse_header  # noqa: E402
 
 V1_HEADER = (
     "Application,ProcessID,SwapChainAddress,Runtime,SyncInterval,PresentFlags,Dropped,"

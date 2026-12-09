@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from monitor_overlay.layout import METRIC_IDS, default_layout, normalize_layout
+from layout import METRIC_IDS, default_layout, normalize_layout
 
 
 def test_normalize_keeps_order_and_fills_gaps() -> None:

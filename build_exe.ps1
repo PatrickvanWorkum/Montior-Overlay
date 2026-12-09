@@ -31,7 +31,7 @@ $arguments = @(
     "--version-file", "build_version.txt"
 )
 foreach ($module in $excluded) { $arguments += @("--exclude-module", $module) }
-$arguments += "monitor_overlay\__main__.py"
+$arguments += "__main__.py"
 
 & $python -c @"
 text = '''VSVersionInfo(

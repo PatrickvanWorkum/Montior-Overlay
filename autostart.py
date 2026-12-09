@@ -41,13 +41,14 @@ def launch_command() -> tuple[str, list[str]]:
     """The (executable, arguments) that starts this installation in the tray."""
     if getattr(sys, "frozen", False):
         return sys.executable, ["--tray"]
-    packaged = Path(__file__).resolve().parents[1] / "Monitor Overlay" / "Monitor Overlay.exe"
+    root = Path(__file__).resolve().parent
+    packaged = root / "Monitor Overlay" / "Monitor Overlay.exe"
     if packaged.is_file():
         return str(packaged), ["--tray"]
     interpreter = Path(sys.executable)
     windowless = interpreter.with_name("pythonw.exe")
     runner = windowless if windowless.exists() else interpreter
-    entry = Path(__file__).resolve().parents[1] / "launch.py"
+    entry = root / "__main__.py"
     return str(runner), [str(entry), "--tray"]
 
 

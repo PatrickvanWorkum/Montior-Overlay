@@ -9,7 +9,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
-from .layout import default_layout, normalize_layout
+from layout import default_layout, normalize_layout
 
 POSITIONS: list[tuple[str, str]] = [
     ("off", "Off"),

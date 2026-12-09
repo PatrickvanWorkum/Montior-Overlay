@@ -22,7 +22,7 @@ class _NvmlBackend:
         raw = pynvml.nvmlDeviceGetName(self._handle)
         self.gpu_name = raw.decode() if isinstance(raw, bytes) else raw
 
-    def read(self) -> dict:
+    def read(self, temperature: bool = True) -> dict:
         nvml = self._nvml
         data = {"gpu_name": self.gpu_name}
         try:
@@ -35,14 +35,13 @@ class _NvmlBackend:
             data["gpu_vram_total_mb"] = mem.total / (1024 * 1024)
         except nvml.NVMLError:
             pass
-        try:
-            data["gpu_temp"] = float(nvml.nvmlDeviceGetTemperature(self._handle, nvml.NVML_TEMPERATURE_GPU))
-        except nvml.NVMLError:
-            pass
-        try:
-            data["gpu_ghz"] = nvml.nvmlDeviceGetClockInfo(self._handle, nvml.NVML_CLOCK_GRAPHICS) / 1000.0
-        except nvml.NVMLError:
-            pass
+        if temperature:
+            try:
+                data["gpu_temp"] = float(
+                    nvml.nvmlDeviceGetTemperature(self._handle, nvml.NVML_TEMPERATURE_GPU)
+                )
+            except nvml.NVMLError:
+                pass
         return data
 
     def close(self) -> None:
@@ -98,9 +97,12 @@ class _SmiBackend:
                     "gpu_ghz": clock / 1000.0 if clock else None,
                 }
 
-    def read(self) -> dict:
+    def read(self, temperature: bool = True) -> dict:
         with self._lock:
-            return dict(self._latest)
+            latest = self._latest
+            if temperature or not latest:
+                return dict(latest)
+            return {key: value for key, value in latest.items() if key != "gpu_temp"}
 
     def close(self) -> None:
         if self._proc.poll() is None:
@@ -111,6 +113,12 @@ class GpuProvider:
     def __init__(self) -> None:
         self.backend = None
         self.source = "unavailable"
+        self._started = False
+
+    def ensure(self) -> None:
+        if self._started:
+            return
+        self._started = True
         for factory in (_NvmlBackend, _SmiBackend):
             try:
                 self.backend = factory()
@@ -119,11 +127,12 @@ class GpuProvider:
             except Exception:
                 continue
 
-    def read(self) -> dict:
+    def read(self, temperature: bool = True) -> dict:
+        self.ensure()
         if self.backend is None:
             return {}
         try:
-            return self.backend.read()
+            return self.backend.read(temperature)
         except Exception:
             return {}
 

@@ -9,7 +9,7 @@ Get-CimInstance Win32_Process |
     Where-Object {
         $_.Name -eq "MonitorOverlay.exe" -or
         ($_.CommandLine -and (
-            $_.CommandLine -match "monitor_overlay" -or
+            $_.CommandLine -match "__main__\.py" -or
             $_.CommandLine -match "launch\.py" -or
             $_.CommandLine -match "Monitor Overlay\\Monitor Overlay\.exe" -or
             $_.CommandLine -match "Monitor Overlay \(THIS ONE\)"

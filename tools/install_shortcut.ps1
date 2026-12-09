@@ -5,7 +5,7 @@ Set-Location $PSScriptRoot\..
 $root = (Get-Location).Path
 $icon = Join-Path $root "assets\icon.ico"
 $pythonw = Join-Path $root ".venv\Scripts\pythonw.exe"
-$entry = Join-Path $root "launch.py"
+$entry = Join-Path $root "__main__.py"
 $shortcutName = "Monitor Overlay.lnk"
 $startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\$shortcutName"
 

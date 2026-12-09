@@ -16,7 +16,7 @@ import time
 from collections import deque
 from pathlib import Path
 
-from ..winapi import composition_timing, performance_counter_ticks
+from winapi import composition_timing, performance_counter_ticks
 
 _CREATE_NO_WINDOW = 0x08000000
 _FRAME_TIME_COLUMNS = ("msbetweenpresents", "frametime", "msbetweendisplaychange")
@@ -25,7 +25,7 @@ _APP_COLUMNS = ("application", "processname")
 
 def _tools_dirs() -> list[Path]:
     """Where PresentMon.exe may live, running from source or frozen by PyInstaller."""
-    candidates = [Path(__file__).resolve().parents[2] / "tools"]
+    candidates = [Path(__file__).resolve().parents[1] / "tools"]
     if getattr(sys, "frozen", False):
         candidates.insert(0, Path(sys.executable).resolve().parent / "tools")
         bundle = getattr(sys, "_MEIPASS", "")
@@ -71,16 +71,25 @@ def parse_header(line: str) -> tuple[int, int | None] | None:
     return frame_column, app_column
 
 
-def aggregate(samples: list[tuple[float, str, float]], now: float, window: float = 1.0) -> float | None:
+def aggregate(samples, now: float, window: float = 1.0) -> float | None:
     """Mean frame rate of the busiest application in the last `window` seconds."""
-    recent = [sample for sample in samples if sample[0] >= now - window]
-    if not recent:
+    cutoff = now - window
+    totals: dict[str, float] = {}
+    counts: dict[str, int] = {}
+    best_app = ""
+    best_count = 0
+    for timestamp, app, frame_ms in samples:
+        if timestamp < cutoff:
+            continue
+        count = counts.get(app, 0) + 1
+        counts[app] = count
+        totals[app] = totals.get(app, 0.0) + frame_ms
+        if count > best_count:
+            best_count = count
+            best_app = app
+    if best_count == 0:
         return None
-    by_app: dict[str, list[float]] = {}
-    for _, app, frame_ms in recent:
-        by_app.setdefault(app, []).append(frame_ms)
-    busiest = max(by_app.values(), key=len)
-    mean_ms = sum(busiest) / len(busiest)
+    mean_ms = totals[best_app] / best_count
     return 1000.0 / mean_ms if mean_ms > 0 else None
 
 
@@ -164,9 +173,13 @@ class PresentMonBackend:
                 self._samples.append((time.monotonic(), app, frame_ms))
 
     def read(self) -> float | None:
+        now = time.monotonic()
+        cutoff = now - 1.0
         with self._lock:
-            samples = list(self._samples)
-        return aggregate(samples, time.monotonic())
+            samples = self._samples
+            while samples and samples[0][0] < cutoff:
+                samples.popleft()
+            return aggregate(samples, now)
 
     def close(self) -> None:
         self._stop.set()
@@ -215,24 +228,57 @@ class FpsProvider:
     GRAPH_POINTS = 120
 
     def __init__(self, presentmon_path: str = "") -> None:
+        self._presentmon_path = presentmon_path
         self.primary: PresentMonBackend | None = None
         self.fallback: DwmBackend | None = None
         self.source = "unavailable"
         self.detail = ""
-        try:
-            self.primary = PresentMonBackend(presentmon_path)
-        except Exception as exc:
-            self.detail = str(exc)
-        try:
-            self.fallback = DwmBackend()
-        except Exception:
-            self.fallback = None
+        self._active = False
+        self._primary_failed = False
+        self._fallback_failed = False
         self._history: deque[tuple[float, float]] = deque(maxlen=2000)
+
+    def set_active(self, active: bool) -> None:
+        """Start or stop frame capture. PresentMon is an ETW session, so leave it off when FPS is hidden."""
+        if active == self._active:
+            return
+        self._active = active
+        if active:
+            self._ensure()
+            return
+        if self.primary is not None:
+            self.primary.close()
+            self.primary = None
+        self._primary_failed = False
+        self.source = "unavailable"
+
+    def _ensure(self) -> None:
+        if self.primary is None and not self._primary_failed:
+            try:
+                self.primary = PresentMonBackend(self._presentmon_path)
+                self.detail = ""
+            except Exception as exc:
+                self.detail = str(exc)
+                self._primary_failed = True
+        if self.fallback is None and not self._fallback_failed:
+            try:
+                self.fallback = DwmBackend()
+            except Exception:
+                self._fallback_failed = True
 
     def reset_peaks(self) -> None:
         self._history.clear()
 
     def read(self) -> dict:
+        if not self._active:
+            return {
+                "fps": None,
+                "fps_min": None,
+                "fps_max": None,
+                "fps_avg": None,
+                "fps_history": [],
+                "fps_source": "unavailable",
+            }
         value = None
         source = "unavailable"
         if self.primary is not None:
@@ -263,6 +309,9 @@ class FpsProvider:
         }
 
     def close(self) -> None:
+        self._active = False
         for backend in (self.primary, self.fallback):
             if backend is not None:
                 backend.close()
+        self.primary = None
+        self.fallback = None

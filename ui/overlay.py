@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QApplication, QWidget
 
-from ..config import SettingsStore
-from ..metrics import Snapshot
-from ..winapi import apply_overlay_styles, raise_to_top
+from config import SettingsStore
+from layout import normalize_layout
+from metrics import Snapshot
+from winapi import apply_overlay_styles, raise_to_top
 from . import theme
 
 ARROW_DOWN = "\u2193"
@@ -23,6 +25,7 @@ class _Text:
     color: QColor
     font: QFont
     rise: float = 0.0
+    width: float = 0.0
 
 
 @dataclass
@@ -66,6 +69,21 @@ class OverlayWindow(QWidget):
         self._corner = "top-right"
         self._last_shown: bool | None = None
         self._fit_scale = 1.0
+        self._font_cache: dict[tuple, QFont] = {}
+        self._metrics_cache: dict[tuple, QFontMetricsF] = {}
+        self._advance_cache: dict[tuple, float] = {}
+        self._color_cache: dict[tuple, QColor] = {}
+        self._named_colors: dict[str, QColor] = {}
+        self._pen_cache: dict[tuple, QPen] = {}
+        self._shadow_pen = QPen(QColor(0, 0, 0, 170))
+        self._core_track = QColor(255, 255, 255, 28)
+        self._signature: tuple | None = None
+        self._layout_key: int | None = None
+        self._layout_blocks: list = []
+        self._laid_out = False
+        self._frame_stamp: tuple | None = None
+        self._fps_row_height = 0.0
+        self._core_row_height = 0.0
 
         self.setWindowFlags(
             Qt.FramelessWindowHint
@@ -75,6 +93,7 @@ class OverlayWindow(QWidget):
             | Qt.NoDropShadowWindowHint
         )
         self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.setFocusPolicy(Qt.NoFocus)
@@ -119,19 +138,38 @@ class OverlayWindow(QWidget):
 
     def set_snapshot(self, snapshot: Snapshot) -> None:
         self._snapshot = snapshot
+        if (
+            self._laid_out
+            and self.isVisible()
+            and self._should_show()
+            and self._frame_key() == self._frame_stamp
+        ):
+            self._reposition()
+            return
         self.refresh()
 
     def refresh(self) -> None:
         if not self._should_show():
+            self._laid_out = False
+            self._frame_stamp = None
             if self.isVisible():
                 self.hide()
             self._notify_visibility(False)
             return
 
         self._items, width, height = self._fit_to_screen()
-        if (width, height) != (self.width(), self.height()):
+        resized = (width, height) != (self.width(), self.height())
+        if resized:
             self.resize(int(width), int(height))
         self._reposition()
+        # Same glyphs and same graph pixels: leave the existing frame on screen.
+        signature = self._visual_signature(self._items)
+        self._laid_out = True
+        self._frame_stamp = self._frame_key()
+        if not resized and signature == self._signature and self.isVisible():
+            self._notify_visibility(True)
+            return
+        self._signature = signature
         if not self.isVisible():
             self.show()
             apply_overlay_styles(self.winId(), True)
@@ -178,9 +216,77 @@ class OverlayWindow(QWidget):
             "bottom-left": (left, bottom),
             "bottom-right": (right, bottom),
         }
-        self.move(*anchors.get(settings.position, anchors["top-right"]))
+        x, y = anchors.get(settings.position, anchors["top-right"])
+        ix, iy = int(x), int(y)
+        if self.x() != ix or self.y() != iy:
+            self.move(ix, iy)
 
     # -- layout ---------------------------------------------------------------
+    def _font(self, family: str, pixels: int, weight: QFont.Weight) -> QFont:
+        key = (family, pixels, int(weight))
+        font = self._font_cache.get(key)
+        if font is None:
+            if len(self._font_cache) > 128:
+                self._font_cache.clear()
+                self._metrics_cache.clear()
+            font = QFont(family)
+            font.setPixelSize(pixels)
+            font.setWeight(weight)
+            self._font_cache[key] = font
+        return font
+
+    def _metrics_for(self, font: QFont) -> QFontMetricsF:
+        key = (font.family(), font.pixelSize(), int(font.weight()))
+        metrics = self._metrics_cache.get(key)
+        if metrics is None:
+            metrics = QFontMetricsF(font)
+            self._metrics_cache[key] = metrics
+        return metrics
+
+    def _advance(self, font: QFont, text: str) -> float:
+        key = (font.family(), font.pixelSize(), int(font.weight()), text)
+        width = self._advance_cache.get(key)
+        if width is None:
+            width = self._metrics_for(font).horizontalAdvance(text)
+            if len(self._advance_cache) > 600:
+                self._advance_cache.clear()
+            self._advance_cache[key] = width
+        return width
+
+    def _tint(self, color: QColor) -> QColor:
+        contrast = self._store.values.text_contrast
+        key = (color.rgba(), contrast)
+        tinted = self._color_cache.get(key)
+        if tinted is None:
+            tinted = theme.adjust(color, contrast)
+            self._color_cache[key] = tinted
+        return tinted
+
+    def _parse_color(self, spec: str) -> QColor:
+        color = self._named_colors.get(spec)
+        if color is None:
+            color = QColor(spec)
+            self._named_colors[spec] = color
+        return color
+
+    def _pen(self, color: QColor, width: float) -> QPen:
+        key = (color.rgba(), width)
+        pen = self._pen_cache.get(key)
+        if pen is None:
+            if len(self._pen_cache) > 48:
+                self._pen_cache.clear()
+            pen = QPen(color, width)
+            self._pen_cache[key] = pen
+        return pen
+
+    def _blocks(self) -> list:
+        layout = self._store.values.metric_layout
+        key = id(layout)
+        if key != self._layout_key:
+            self._layout_key = key
+            self._layout_blocks = normalize_layout(layout)
+        return self._layout_blocks
+
     def _fonts(self, family: str | None = None, size: int | None = None) -> dict[str, QFont]:
         scale = self._scale()
         family = family or "Segoe UI"
@@ -188,10 +294,7 @@ class OverlayWindow(QWidget):
         ratio = (base / 13.0) * scale
 
         def make(pixels: int, weight: QFont.Weight) -> QFont:
-            font = QFont(family)
-            font.setPixelSize(max(6, int(round(pixels * ratio))))
-            font.setWeight(weight)
-            return font
+            return self._font(family, max(6, int(round(pixels * ratio))), weight)
 
         return {
             "label": make(13, QFont.Bold),
@@ -203,29 +306,25 @@ class OverlayWindow(QWidget):
         }
 
     def _build_items(self) -> list:
-        from datetime import datetime
-
-        from ..layout import normalize_layout
-
         settings = self._store.values
         snapshot = self._snapshot
-        contrast = settings.text_contrast
         scale = self._scale()
         gap = 4.0 * scale
         items: list = []
 
         def tint(color: QColor) -> QColor:
-            return theme.adjust(color, contrast)
+            return self._tint(color)
 
         def number(value: float | None, digits: int = 0) -> str:
             return "--" if value is None else f"{value:.{digits}f}"
 
         def tools_for(block: dict):
             fonts = self._fonts(block.get("font_family"), int(block.get("font_size") or 13))
-            label_color = QColor(block.get("color") or "#ffffff")
+            label_color = self._parse_color(block.get("color") or "#ffffff")
 
             def text(value: str, color: QColor, font_key: str = "value", rise: float = 0.0) -> _Text:
-                return _Text(value, tint(color), fonts[font_key], rise)
+                font = fonts[font_key]
+                return _Text(value, tint(color), font, rise, self._advance(font, value))
 
             def unit(value: str) -> list:
                 return [
@@ -342,7 +441,7 @@ class OverlayWindow(QWidget):
                 items.append(_Gap(gap))
                 items.append(text(datetime.now().strftime("%H:%M"), theme.VALUE))
 
-        for block in normalize_layout(settings.metric_layout):
+        for block in self._blocks():
             append_block(block)
         return items
 
@@ -366,7 +465,7 @@ class OverlayWindow(QWidget):
 
     def _item_width(self, item) -> float:
         if isinstance(item, _Text):
-            return QFontMetricsF(item.font).horizontalAdvance(item.text)
+            return item.width
         if isinstance(item, _Gap):
             return item.width
         if isinstance(item, _Separator):
@@ -391,7 +490,7 @@ class OverlayWindow(QWidget):
         tallest = 0.0
         for item in row:
             if isinstance(item, _Text):
-                tallest = max(tallest, QFontMetricsF(item.font).height())
+                tallest = max(tallest, self._metrics_for(item.font).height())
         if tallest == 0.0:
             tallest = 14.0 * scale
         width = sum(self._item_width(item) for item in row)
@@ -412,6 +511,103 @@ class OverlayWindow(QWidget):
             if index:
                 height += row_gap
         return max(max(widths, default=0.0) + pad_x * 2, 20.0), max(height, 12.0)
+
+    def _visual_signature(self, items: list) -> tuple:
+        """Pixel identity of the bar. Sub-pixel noise does not count as a change."""
+        settings = self._store.values
+        parts: list = [round(self._fit_scale, 5), settings.background_opacity, settings.text_contrast]
+        for row in self._rows(items):
+            _width, tallest = self._row_metrics(row)
+            for item in row:
+                if isinstance(item, _Text):
+                    parts.append(
+                        (item.text, item.color.rgba(), item.font.pixelSize(), int(item.font.weight()), item.rise)
+                    )
+                elif isinstance(item, _FpsGraph):
+                    self._fps_row_height = tallest
+                    parts.append(self._fps_pixels(tallest))
+                elif isinstance(item, _CoreGraph):
+                    self._core_row_height = tallest
+                    parts.append(self._core_pixels(tallest))
+                elif isinstance(item, _Gap):
+                    parts.append(item.width)
+                else:
+                    parts.append("|")
+        return tuple(parts)
+
+    def _fps_pixels(self, height: float) -> tuple:
+        history = self._snapshot.fps_history or []
+        if len(history) < 2:
+            return (len(history),)
+        low = min(history)
+        high = max(history)
+        if high - low < 5:
+            low, high = low - 2.5, high + 2.5
+        span = max(high - low, 1e-6)
+        usable = max(height - 2.0, 1.0)
+        average = sum(history) / len(history)
+        threshold = average * 0.6
+        ys = tuple(int(round((value - low) / span * usable * 8.0)) for value in history)
+        spikes = tuple(index for index, value in enumerate(history) if value < threshold)
+        return (f"{high:.0f}", f"{low:.0f}", ys, spikes)
+
+    def _core_pixels(self, height: float) -> tuple:
+        cores = self._snapshot.cpu_cores or []
+        if not cores or height <= 0:
+            return ()
+        return tuple(
+            int(round(max(1.0, height * min(max(load, 0.0), 100.0) / 100.0) * 8.0)) for load in cores
+        )
+
+    def _frame_key(self) -> tuple | None:
+        """Cheap identity of the visible readings. Equal keys draw the same pixels."""
+        if not self._laid_out:
+            return None
+        settings = self._store.values
+        snapshot = self._snapshot
+        parts: list = []
+
+        def number(value: float | None, digits: int = 0) -> str:
+            return "--" if value is None else f"{value:.{digits}f}"
+
+        for block in self._blocks():
+            enabled = block.get("enabled", True)
+            if enabled is not None and not enabled:
+                continue
+            metric_id = block["id"]
+            if metric_id == "fps":
+                parts.append((number(snapshot.fps), number(snapshot.fps_min), number(snapshot.fps_max)))
+                if settings.show_fps_graph:
+                    parts.append(self._fps_pixels(self._fps_row_height))
+            elif metric_id == "cpu":
+                parts.append(
+                    (
+                        number(snapshot.cpu_total),
+                        number(snapshot.cpu_effective_peak),
+                        number(snapshot.cpu_ghz, 2),
+                        number(snapshot.cpu_ghz_peak, 2),
+                    )
+                )
+                if settings.show_core_graph:
+                    parts.append(self._core_pixels(self._core_row_height))
+                if settings.kernel_metrics:
+                    parts.append(number(snapshot.cpu_temp))
+            elif metric_id == "gpu":
+                gpu = [number(snapshot.gpu_util), number(snapshot.gpu_vram_used_mb, 1), number(snapshot.gpu_vram_total_mb, 1)]
+                if settings.show_gpu_temp:
+                    gpu.append(number(snapshot.gpu_temp))
+                parts.append(tuple(gpu))
+            elif metric_id == "ram":
+                parts.append((number(snapshot.ram_used_gb, 1), number(snapshot.ram_total_gb, 1)))
+            elif metric_id == "disk":
+                parts.append((number(snapshot.disk_read_mb_s, 1), number(snapshot.disk_write_mb_s, 1)))
+            elif metric_id == "net":
+                parts.append((number(snapshot.net_down_mbps, 1), number(snapshot.net_up_mbps, 1)))
+            elif metric_id == "app":
+                parts.append((self._app_label(snapshot), number(snapshot.app_cpu), number(snapshot.app_ram_mb)))
+            elif metric_id == "clock":
+                parts.append(datetime.now().strftime("%H:%M"))
+        return tuple(parts)
 
     # -- painting -------------------------------------------------------------
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt naming
@@ -434,7 +630,7 @@ class OverlayWindow(QWidget):
             content_top = y
             content_bottom = y + tallest
             value_font = next((item.font for item in row if isinstance(item, _Text)), self._fonts()["value"])
-            value_metrics = QFontMetricsF(value_font)
+            value_metrics = self._metrics_for(value_font)
             baseline = content_top + (
                 content_bottom - content_top + value_metrics.ascent() - value_metrics.descent()
             ) / 2
@@ -458,26 +654,23 @@ class OverlayWindow(QWidget):
 
     def _draw_text(self, painter: QPainter, item: _Text, x: float, baseline: float) -> None:
         painter.setFont(item.font)
-        shadow = QColor(0, 0, 0, 170)
-        painter.setPen(shadow)
+        painter.setPen(self._shadow_pen)
         painter.drawText(QPointF(x + 1, baseline + 1), item.text)
         painter.setPen(item.color)
         painter.drawText(QPointF(x, baseline), item.text)
 
     def _draw_separator(self, painter: QPainter, x: float, top: float, bottom: float) -> None:
-        color = theme.adjust(theme.SEPARATOR, self._store.values.text_contrast)
-        painter.setPen(QPen(color, max(1.0, round(self._scale()))))
+        color = self._tint(theme.SEPARATOR)
+        painter.setPen(self._pen(color, max(1.0, round(self._scale()))))
         painter.drawLine(QPointF(x, top + 1), QPointF(x, bottom - 1))
 
     def _draw_fps_graph(self, painter: QPainter, rect: QRectF) -> None:
-        contrast = self._store.values.text_contrast
         scale = self._scale()
         painter.fillRect(rect, theme.GRAPH_BG)
 
         history = self._snapshot.fps_history or []
         tiny = self._fonts()["tiny"]
-        tiny_metrics = QFontMetricsF(tiny)
-        label_width = tiny_metrics.horizontalAdvance("0000") if history else 0.0
+        label_width = self._advance(tiny, "0000") if history else 0.0
         plot = QRectF(rect.left(), rect.top(), max(4.0, rect.width() - label_width - 2 * scale), rect.height())
 
         if len(history) >= 2:
@@ -500,18 +693,19 @@ class OverlayWindow(QWidget):
                 else:
                     path.lineTo(point)
 
-            spike_pen = QPen(theme.adjust(theme.GRAPH_SPIKE, contrast), max(1.0, scale))
+            pen_width = max(1.0, scale)
+            spike_pen = self._pen(self._tint(theme.GRAPH_SPIKE), pen_width)
             for index, value in enumerate(history):
                 if value < average * 0.6:
                     spike_x = plot.left() + index * step
                     painter.setPen(spike_pen)
                     painter.drawLine(QPointF(spike_x, plot.top() + 1), QPointF(spike_x, plot.bottom() - 1))
 
-            painter.setPen(QPen(theme.adjust(theme.GRAPH_LINE, contrast), max(1.0, scale)))
+            painter.setPen(self._pen(self._tint(theme.GRAPH_LINE), pen_width))
             painter.drawPath(path)
 
             painter.setFont(tiny)
-            painter.setPen(theme.adjust(theme.GRAPH_LABEL, contrast))
+            painter.setPen(self._tint(theme.GRAPH_LABEL))
             label_left = rect.right() - label_width
             half = rect.height() / 2
             painter.drawText(
@@ -525,7 +719,7 @@ class OverlayWindow(QWidget):
                 f"{low:.0f}",
             )
         else:
-            painter.setPen(QPen(theme.adjust(theme.GRAPH_LINE, contrast), max(1.0, scale)))
+            painter.setPen(self._pen(self._tint(theme.GRAPH_LINE), max(1.0, scale)))
             painter.drawLine(
                 QPointF(plot.left(), plot.center().y()), QPointF(plot.right(), plot.center().y())
             )
@@ -534,16 +728,16 @@ class OverlayWindow(QWidget):
         cores = self._snapshot.cpu_cores or []
         if not cores:
             return
-        contrast = self._store.values.text_contrast
         scale = self._scale()
         bar = max(2.0, round(2.5 * scale))
         space = max(1.0, round(1.0 * scale))
         painter.setPen(Qt.NoPen)
+        track = self._core_track
         for index, load in enumerate(cores):
             left = rect.left() + index * (bar + space)
-            painter.fillRect(QRectF(left, rect.top(), bar, rect.height()), QColor(255, 255, 255, 28))
+            painter.fillRect(QRectF(left, rect.top(), bar, rect.height()), track)
             height = max(1.0, rect.height() * min(load, 100.0) / 100.0)
             painter.fillRect(
                 QRectF(left, rect.bottom() - height, bar, height),
-                theme.adjust(theme.core_color(load), contrast),
+                self._tint(theme.core_color(load)),
             )

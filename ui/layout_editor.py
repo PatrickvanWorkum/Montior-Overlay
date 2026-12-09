@@ -117,7 +117,7 @@ class _RowDelegate(QStyledItemDelegate):
         label = QRect(box.rect.right() + 6, strip.top(), strip.width() - 22, strip.height())
         painter.drawText(label, int(Qt.AlignVCenter | Qt.AlignLeft), str(extra.get("label") or ""))
 
-from ..layout import default_layout, normalize_layout
+from layout import default_layout, normalize_layout
 from . import theme
 from .widgets import SpinBox
 

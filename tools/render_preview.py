@@ -14,9 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from PySide6.QtGui import QColor, QPainter, QPixmap  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from monitor_overlay.config import DETAIL_LEVELS, SettingsStore  # noqa: E402
-from monitor_overlay.metrics import Snapshot  # noqa: E402
-from monitor_overlay.ui.overlay import OverlayWindow  # noqa: E402
+from config import DETAIL_LEVELS, SettingsStore  # noqa: E402
+from metrics import Snapshot  # noqa: E402
+from ui.overlay import OverlayWindow  # noqa: E402
 
 SAMPLE = Snapshot(
     fps=60.0,
@@ -92,7 +92,7 @@ def main() -> int:
     canvas.save(str(output))
     print(f"wrote {output} ({canvas.width()}x{canvas.height()})")
 
-    from monitor_overlay.ui.control import ControlWindow
+    from ui.control import ControlWindow
 
     control = ControlWindow(store)
     control.resize(660, 2080)  # tall enough that every row renders without scrolling
