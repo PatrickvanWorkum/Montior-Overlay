@@ -92,12 +92,18 @@ def main() -> int:
     canvas.save(str(output))
     print(f"wrote {output} ({canvas.width()}x{canvas.height()})")
 
+    from PySide6.QtWidgets import QScrollArea
+
     from ui.control import ControlWindow
 
     control = ControlWindow(store)
-    control.resize(660, 2080)  # tall enough that every row renders without scrolling
+    control.ensurePolished()
+    page = control.findChild(QScrollArea).widget()
+    # The page has a stretch so a tall window would end in empty space.
+    control.resize(660, max(480, page.sizeHint().height() + 4))
     control.ensurePolished()
     shot = QPixmap(control.size())
+    shot.fill(QColor(30, 32, 36))
     control.render(shot)
     control_output = output.with_name(output.stem + "_control.png")
     shot.save(str(control_output))

@@ -66,6 +66,7 @@ def test_missing_data_renders(app: QApplication) -> None:
 
 def test_graph_toggles(app: QApplication) -> None:
     store = SettingsStore()
+    store.values.text_scale = 0.6
     overlay = OverlayWindow(store)
     overlay._snapshot = SAMPLE
     widths = {}

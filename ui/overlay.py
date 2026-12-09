@@ -247,7 +247,11 @@ class OverlayWindow(QWidget):
         key = (font.family(), font.pixelSize(), int(font.weight()), text)
         width = self._advance_cache.get(key)
         if width is None:
-            width = self._metrics_for(font).horizontalAdvance(text)
+            metrics = self._metrics_for(font)
+            # horizontalAdvance is a hair short of what drawText paints, so the
+            # next glyph was starting inside this one. Keep the wider measure,
+            # plus a pixel for the drop shadow.
+            width = max(metrics.horizontalAdvance(text), metrics.boundingRect(text).width()) + 1.5
             if len(self._advance_cache) > 600:
                 self._advance_cache.clear()
             self._advance_cache[key] = width
@@ -309,7 +313,7 @@ class OverlayWindow(QWidget):
         settings = self._store.values
         snapshot = self._snapshot
         scale = self._scale()
-        gap = 4.0 * scale
+        gap = 7.0 * scale
         items: list = []
 
         def tint(color: QColor) -> QColor:
@@ -327,9 +331,11 @@ class OverlayWindow(QWidget):
                 return _Text(value, tint(color), font, rise, self._advance(font, value))
 
             def unit(value: str) -> list:
+                font = fonts["unit"]
                 return [
-                    _Gap(1.5 * scale),
-                    _Text(value, tint(theme.VALUE_DIM), fonts["unit"], 3.5 * scale),
+                    _Gap(2.5 * scale),
+                    _Text(value, tint(theme.VALUE_DIM), font, 3.5 * scale, self._advance(font, value)),
+                    _Gap(3.0 * scale),
                 ]
 
             return fonts, label_color, text, unit
@@ -367,7 +373,9 @@ class OverlayWindow(QWidget):
                 items.append(text("CPU", label_color, "label"))
                 items.append(_Gap(gap))
                 items.append(text(f"{number(snapshot.cpu_total)}%", theme.VALUE))
+                items.append(_Gap(gap * 0.55))
                 items.append(text("/", theme.VALUE_DIM))
+                items.append(_Gap(gap * 0.55))
                 items.append(text(f"{ARROW_UP}{number(snapshot.cpu_effective_peak)}%", theme.VALUE))
                 if settings.show_core_graph:
                     items.append(_Gap(gap))
@@ -378,7 +386,9 @@ class OverlayWindow(QWidget):
                     items.extend(unit("\u00b0C"))
                 items.append(_Gap(gap * 1.5))
                 items.append(text(number(snapshot.cpu_ghz, 2), theme.VALUE))
+                items.append(_Gap(gap * 0.55))
                 items.append(text("/", theme.VALUE_DIM))
+                items.append(_Gap(gap * 0.55))
                 items.append(text(f"{ARROW_UP}{number(snapshot.cpu_ghz_peak, 2)}", theme.VALUE))
                 items.extend(unit("GHz"))
                 return
@@ -393,7 +403,9 @@ class OverlayWindow(QWidget):
                     items.extend(unit("\u00b0C"))
                 items.append(_Gap(gap * 1.5))
                 items.append(text(number(snapshot.gpu_vram_used_mb, 1), theme.VRAM_USED))
+                items.append(_Gap(gap * 0.55))
                 items.append(text("/", theme.VALUE_DIM))
+                items.append(_Gap(gap * 0.55))
                 items.append(text(number(snapshot.gpu_vram_total_mb, 1), theme.VALUE))
                 items.extend(unit("MB"))
                 return
@@ -402,7 +414,9 @@ class OverlayWindow(QWidget):
                 items.append(text("RAM", label_color, "label"))
                 items.append(_Gap(gap))
                 items.append(text(number(snapshot.ram_used_gb, 1), theme.VALUE))
+                items.append(_Gap(gap * 0.55))
                 items.append(text("/", theme.VALUE_DIM))
+                items.append(_Gap(gap * 0.55))
                 items.append(text(number(snapshot.ram_total_gb, 1), theme.VALUE))
                 items.extend(unit("GB"))
                 return
