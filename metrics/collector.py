@@ -34,6 +34,8 @@ class MetricsCollector(QThread):
         self._layout_ref: list | None = None
         self._active: frozenset[str] = frozenset()
         self._sources: dict | None = None
+        self._demand = True
+        self._idle = False
 
     def request_reset(self) -> None:
         with self._lock:
@@ -42,6 +44,11 @@ class MetricsCollector(QThread):
     def set_kernel_metrics(self, enabled: bool) -> None:
         with self._lock:
             self._kernel_metrics = enabled
+
+    def set_demand(self, needed: bool) -> None:
+        """Sample only while the bar or the settings window is actually open."""
+        with self._lock:
+            self._demand = needed
 
     def stop(self) -> None:
         with self._lock:
@@ -80,12 +87,16 @@ class MetricsCollector(QThread):
         foreground = ForegroundProcessProvider()
 
         active = self._active_metrics()
-        if "cpu" in active:
+        with self._lock:
+            demand = self._demand
+        if demand and "cpu" in active:
             cpu.ensure()
-        if "gpu" in active:
+        if demand and "gpu" in active:
             gpu.ensure()
-        fps.set_active("fps" in active)
-        temperature.set_enabled(self._kernel_metrics and "cpu" in active)
+        if demand:
+            fps.set_active("fps" in active)
+            temperature.set_enabled(self._kernel_metrics and "cpu" in active)
+        self._idle = not demand
         self._emit_sources(fps, gpu, cpu)
 
         try:
@@ -96,8 +107,30 @@ class MetricsCollector(QThread):
                     reset = self._reset_requested
                     self._reset_requested = False
                     kernel_metrics = self._kernel_metrics
+                    demand = self._demand
+
+                if not demand:
+                    if not self._idle:
+                        self._idle = True
+                        fps.set_active(False)
+                        temperature.set_enabled(False)
+                    self.msleep(200)
+                    continue
 
                 active = self._active_metrics()
+                if self._idle:
+                    # One real interval after the pause, so the first CPU figure
+                    # is not the average of the whole time the bar was hidden.
+                    self._idle = False
+                    if "cpu" in active:
+                        cpu.discard_interval()
+                    if "gpu" in active:
+                        gpu.ensure()
+                    fps.set_active("fps" in active)
+                    temperature.set_enabled(kernel_metrics and "cpu" in active)
+                    self.msleep(max(100, int(self._store.values.update_interval_ms)))
+                    continue
+
                 if reset:
                     cpu.reset_peaks()
                     fps.reset_peaks()

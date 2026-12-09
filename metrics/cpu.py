@@ -40,6 +40,13 @@ class CpuProvider:
         self.effective_peak = 0.0
         self.ghz_peak = 0.0
 
+    def discard_interval(self) -> None:
+        """Drop a gap so the next read is one normal sample, not the time spent paused."""
+        self.ensure()
+        psutil.cpu_percent(percpu=True)
+        if self._pdh is not None:
+            self._pdh.collect()
+
     def read(self) -> dict:
         self.ensure()
         assert self._pdh is not None

@@ -107,7 +107,6 @@ class OverlayWindow(QWidget):
     # -- lifecycle ------------------------------------------------------------
     def start(self) -> None:
         self.refresh()
-        self._topmost_timer.start()
 
     def toggle_overlay(self) -> None:
         self.set_overlay_on(not self._should_show())
@@ -134,6 +133,10 @@ class OverlayWindow(QWidget):
         if showing == self._last_shown:
             return
         self._last_shown = showing
+        if showing:
+            self._topmost_timer.start()
+        else:
+            self._topmost_timer.stop()
         self.visibility_changed.emit(showing)
 
     def set_snapshot(self, snapshot: Snapshot) -> None:

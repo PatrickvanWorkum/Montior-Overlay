@@ -63,7 +63,10 @@ class MonitorOverlayApp:
         self.control.reset_peaks_requested.connect(self._reset_peaks)
         self.control.exit_requested.connect(self.quit)
         self.overlay.visibility_changed.connect(self._on_overlay_visibility)
+        self.control.visibility_changed.connect(self._on_settings_visibility)
         self.store.changed.connect(self._on_setting_changed)
+        self._overlay_on = self.store.values.position != "off"
+        self._settings_on = False
 
         self._build_tray()
 
@@ -79,6 +82,7 @@ class MonitorOverlayApp:
         self.collector.stop()
         self.collector = MetricsCollector(self.store)
         self._connect_collector()
+        self.collector.set_demand(self._overlay_on or self._settings_on)
         self.collector.start()
 
     def _build_tray(self) -> None:
@@ -117,8 +121,17 @@ class MonitorOverlayApp:
         self.control.activateWindow()
 
     def _on_overlay_visibility(self, on: bool) -> None:
+        self._overlay_on = on
         self.toggle_action.setText("Turn overlay off" if on else "Turn overlay on")
         self.control.set_power_state(on)
+        self._set_demand()
+
+    def _on_settings_visibility(self, on: bool) -> None:
+        self._settings_on = on
+        self._set_demand()
+
+    def _set_demand(self) -> None:
+        self.collector.set_demand(self._overlay_on or self._settings_on)
 
     def _on_setting_changed(self, name: str) -> None:
         if name in ("kernel_metrics", "*"):
@@ -137,6 +150,8 @@ class MonitorOverlayApp:
         gc.collect()
         gc.freeze()
         gc.set_threshold(4000, 20, 20)
+        self._settings_on = show_settings
+        self._set_demand()
         self.collector.start()
         self.overlay.start()
         if show_settings:

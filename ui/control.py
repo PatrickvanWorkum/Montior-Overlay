@@ -47,6 +47,7 @@ class ControlWindow(QWidget):
     overlay_toggle_requested = Signal()
     reset_peaks_requested = Signal()
     exit_requested = Signal()
+    visibility_changed = Signal(bool)
 
     def __init__(self, store: SettingsStore) -> None:
         super().__init__()
@@ -508,8 +509,13 @@ class ControlWindow(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt naming
         super().showEvent(event)
+        self.visibility_changed.emit(True)
         if self._last_snapshot is not None:
             self._paint_status(self._last_snapshot)
+
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        super().hideEvent(event)
+        self.visibility_changed.emit(False)
 
     def _paint_status(self, snapshot: Snapshot) -> None:
         source = snapshot.cpu_temp_source

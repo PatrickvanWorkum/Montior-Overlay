@@ -71,6 +71,24 @@ def parse_header(line: str) -> tuple[int, int | None] | None:
     return frame_column, app_column
 
 
+def _field(line: str, index: int) -> str | None:
+    """One CSV column, without splitting the rest of the row."""
+    start = 0
+    for _ in range(index):
+        comma = line.find(",", start)
+        if comma < 0:
+            return None
+        start = comma + 1
+    end = line.find(",", start)
+    if end < 0:
+        end = len(line)
+    while start < end and line[start] in " \t":
+        start += 1
+    while end > start and line[end - 1] in " \t\r\n":
+        end -= 1
+    return line[start:end]
+
+
 def aggregate(samples, now: float, window: float = 1.0) -> float | None:
     """Mean frame rate of the busiest application in the last `window` seconds."""
     cutoff = now - window
@@ -95,11 +113,6 @@ def aggregate(samples, now: float, window: float = 1.0) -> float | None:
 
 class PresentMonBackend:
     name = "PresentMon"
-    ARG_SETS = (
-        # PresentMon 2.x, then the 1.x single-dash spelling.
-        ["--output_stdout", "--no_console_stats", "--stop_existing_session"],
-        ["-output_stdout", "-stop_existing_session", "-no_top"],
-    )
 
     def __init__(self, configured_path: str = "") -> None:
         exe = find_presentmon(configured_path)
@@ -111,8 +124,17 @@ class PresentMonBackend:
         self._stop = threading.Event()
         self._proc: subprocess.Popen | None = None
         self._own_exe = os.path.basename(sys.executable).lower()
+        self._names: dict[str, str] = {}
         self._started = False
-        for args in self.ARG_SETS:
+        # Our own window presents frames too. Leaving that exe out of the trace
+        # does not change the reported rate: those frames were already ignored.
+        own = os.path.basename(sys.executable)
+        arg_sets = (
+            ["--output_stdout", "--no_console_stats", "--stop_existing_session", "--exclude", own],
+            ["--output_stdout", "--no_console_stats", "--stop_existing_session"],
+            ["-output_stdout", "-stop_existing_session", "-no_top"],
+        )
+        for args in arg_sets:
             if self._try_start(args):
                 self._started = True
                 break
@@ -152,23 +174,39 @@ class PresentMonBackend:
         threading.Thread(target=self._pump, args=(proc, frame_col, app_col), daemon=True).start()
         return True
 
+    def _shared_name(self, app: str) -> str:
+        cached = self._names.get(app)
+        if cached is not None:
+            return cached
+        if len(self._names) > 64:
+            self._names.clear()
+        self._names[app] = app
+        return app
+
     def _pump(self, proc: subprocess.Popen, frame_col: int, app_col: int | None) -> None:
         assert proc.stdout is not None
+        own = self._own_exe
+        own_len = len(own)
         for line in proc.stdout:
             if self._stop.is_set():
                 break
-            parts = line.strip().split(",")
-            if len(parts) <= frame_col:
+            frame_text = _field(line, frame_col)
+            if not frame_text:
                 continue
             try:
-                frame_ms = float(parts[frame_col])
+                frame_ms = float(frame_text)
             except ValueError:
                 continue
             if frame_ms <= 0:
                 continue
-            app = parts[app_col].strip() if app_col is not None and len(parts) > app_col else "app"
-            if app.lower() == self._own_exe:
+            if app_col is None:
+                app = "app"
+            else:
+                found = _field(line, app_col)
+                app = "app" if found is None else found
+            if len(app) == own_len and app.lower() == own:
                 continue
+            app = self._shared_name(app)
             with self._lock:
                 self._samples.append((time.monotonic(), app, frame_ms))
 
